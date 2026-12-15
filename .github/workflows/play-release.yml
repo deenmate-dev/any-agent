@@ -1,0 +1,184 @@
+name: Play Release (final AAB + universal APK)
+
+# FINAL Play build: signed release bundle (-PplayBundle=true, rootfs in the install-time
+# asset pack) plus one universal APK built from that bundle with bundletool, installable
+# directly on a phone. Signed with the upload key from the RELEASE_* secrets (the same key
+# enrolled in Play App Signing); the signing certificate fingerprint is verified in-run.
+# Manual: Actions -> Play Release (final AAB + universal APK) -> Run workflow.
+# artifacts: anyagent-play-release-aab, anyagent-play-universal-apk
+# NOTE: builds use the AdMob IDs configured in app/build.gradle.kts defaults (Google test
+# IDs) unless -Padmob* properties are passed — pass the real IDs before a Console upload
+# that should earn, or accept test ads. See docs/play-console.md.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: anyagent-play-release
+  cancel-in-progress: false
+
+permissions:
+  # write is only for the netcap step below, which may have to publish the netcap-v* release
+  contents: write
+
+jobs:
+  build-play-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+      # real AdMob IDs (the debug workflow deliberately does not set these: it builds with test IDs)
+      ADMOB_APP_ID: ${{ secrets.ADMOB_APP_ID }}
+      ADMOB_BANNER_UNIT_ID: ${{ secrets.ADMOB_BANNER_UNIT_ID }}
+      ADMOB_INTERSTITIAL_UNIT_ID: ${{ secrets.ADMOB_INTERSTITIAL_UNIT_ID }}
+      ADMOB_REWARDED_UNIT_ID: ${{ secrets.ADMOB_REWARDED_UNIT_ID }}
+      ADMOB_TEST_DEVICE_IDS: ${{ secrets.ADMOB_TEST_DEVICE_IDS }}
+
+    steps:
+      - name: Checkout source (private, with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: mirrorcashbd-coder/any-agent-source
+          token: ${{ secrets.SOURCE_PAT }}
+          # this build never pushes, so do not leave the token in the runner's git config
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve ANDROID_HOME
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          java -version 2>&1 | head -1
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install SDK platform 37.1 + build-tools + NDK (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing — SDK not installed at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-37.1" "build-tools;37.0.0" "ndk;27.1.12297006" >/dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.1" || { echo "platforms;android-37.1 missing after install"; exit 1; }
+          test -d "$ANDROID_HOME/ndk/27.1.12297006" || { echo "NDK 27.1.12297006 missing after install"; exit 1; }
+
+      - name: Set up Go (for the bridge build)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agy_ide_bridge/go.mod
+
+      - name: Preload the pinned rootfs (base asset + Play asset pack copy)
+        run: |
+          set -e
+          bash scripts/download-rootfs.sh arm64
+          ls -lh app/src/abi/arm64/assets/rootfs.zip rootfs_pack/src/main/assets/rootfs.zip
+
+      # release builds refuse to run without netcap/release.json SHA pins (checkNetcapPin);
+      # this publishes-or-checks the netcap-v<version> release in THIS (shell) repo and writes the pins
+      - name: Publish or check the Network Interceptor engine (release pins)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NETCAP_REPO: ${{ github.repository }}
+        run: bash scripts/netcap_release/netcap_release.sh ci
+
+      - name: Restore upload keystore from secret
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "Error: RELEASE_KEYSTORE_BASE64 secret is missing in GitHub repository settings."
+            exit 1
+          fi
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > app/release.jks
+          keytool -list -keystore app/release.jks -storepass "$RELEASE_STORE_PASSWORD" | head -5
+
+      - name: Build the signed Play release bundle (AAB)
+        run: |
+          set -e
+          WORKERS="${BUILD_WORKERS:-2}"
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew bundleRelease -PplayBundle=true -Pchroot=false --no-daemon --no-configuration-cache --max-workers="$WORKERS" 2>&1 | tee play-release-build.log
+          ls -lh app/build/outputs/bundle/release/
+
+      - name: Verify the real AdMob App ID is baked into the bundle build
+        run: |
+          set -e
+          MERGED=$(find app/build/intermediates -path '*merged_manifest*release*AndroidManifest.xml' | head -1)
+          echo "merged manifest: $MERGED"
+          grep -q "$ADMOB_APP_ID" "$MERGED" || { echo "FAIL: real AdMob App ID not in the merged manifest (test IDs would ship)"; exit 1; }
+          echo "OK: real AdMob App ID is in the merged manifest"
+
+      - name: Verify the AAB carries the rootfs in the pack, not the base
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/release/*.aab | head -1)
+          echo "Bundle: $AAB"
+          unzip -l "$AAB" | grep -E "rootfs\.zip" || { echo "rootfs.zip not found in the bundle at all"; exit 1; }
+          unzip -l "$AAB" | grep -q "rootfs_pack/assets/rootfs.zip" || { echo "FAIL: rootfs.zip is not in the asset pack"; exit 1; }
+          if unzip -l "$AAB" | grep -q "base/assets/rootfs.zip"; then
+            echo "FAIL: rootfs.zip is duplicated in the base module"
+            exit 1
+          fi
+          echo "OK: rootfs.zip is only in the install-time asset pack"
+
+      - name: Upload the AAB as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyagent-play-release-aab
+          path: ${{ github.workspace }}/app/build/outputs/bundle/release/*.aab
+          retention-days: 30
+          if-no-files-found: error
+
+      # One single APK with everything inside (base app + install-time rootfs pack), signed
+      # with the upload key so it installs exactly like the bundle's own APK would.
+      - name: Build one universal APK from the bundle (signed with the upload key)
+        env:
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/release/*.aab | head -1)
+          curl -fL -o bundletool.jar https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar
+          java -jar bundletool.jar build-apks --bundle="$AAB" --output=universal.apks --mode=universal \
+            --ks="$GITHUB_WORKSPACE/app/release.jks" --ks-key-alias="$RELEASE_KEY_ALIAS" \
+            --ks-pass=env:RELEASE_STORE_PASSWORD --key-pass=env:RELEASE_STORE_PASSWORD
+          unzip -o universal.apks universal.apk -d universal-out
+          ls -lh universal-out/universal.apk
+          unzip -l universal-out/universal.apk | grep -E "assets/rootfs\.zip" || { echo "FAIL: rootfs.zip missing from the universal APK"; exit 1; }
+          echo "OK: the universal APK carries rootfs.zip (everything in one file)"
+
+      - name: Verify the universal APK signature is the upload key
+        run: |
+          set -e
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          CERT=$("$APKSIGNER" verify --print-certs universal-out/universal.apk | grep "SHA-256" | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          EXPECTED="a81eb8afb40e21d9eeacc5ff6541c3101c87615690f9f6b054d09b047a973eaa"
+          echo "signer sha256: $CERT"
+          if [ "$CERT" != "$EXPECTED" ]; then
+            echo "FAIL: APK signed with the wrong key (expected the enrolled upload key)"
+            exit 1
+          fi
+          echo "OK: universal APK is signed with the enrolled upload key"
+
+      - name: Upload the universal APK (install directly on a phone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyagent-play-universal-apk
+          path: ${{ github.workspace }}/universal-out/universal.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Remove Keystore
+        if: always()
+        run: rm -f app/release.jks
