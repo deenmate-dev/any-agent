@@ -1,0 +1,119 @@
+name: Play Bundle Proof (rootfs asset pack)
+
+# Proof that the preloaded rootfs goes into the install-time Play asset pack (-PplayBundle=true)
+# instead of the base assets: builds a debug bundle and checks the AAB contents.
+# Manual: Actions -> Play Bundle Proof (rootfs asset pack) -> Run workflow.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: anyagent-play-proof
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-play-bundle-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout source (private, with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/any-agent-source
+          token: ${{ secrets.SOURCE_PAT }}
+          # this build never pushes, so do not leave the token in the runner's git config
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve ANDROID_HOME
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          java -version 2>&1 | head -1
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install SDK platform 37.1 + build-tools + NDK (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing — SDK not installed at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-37.1" "build-tools;37.0.0" "ndk;27.1.12297006" >/dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.1" || { echo "platforms;android-37.1 missing after install"; exit 1; }
+          test -d "$ANDROID_HOME/ndk/27.1.12297006" || { echo "NDK 27.1.12297006 missing after install"; exit 1; }
+
+      - name: Set up Go (for the bridge build)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agy_ide_bridge/go.mod
+
+      - name: Preload the pinned rootfs into the APK assets and the asset pack
+        run: |
+          set -e
+          bash scripts/download-rootfs.sh arm64
+          ls -lh app/src/abi/arm64/assets/rootfs.zip rootfs_pack/src/main/assets/rootfs.zip
+
+      - name: Build the Play bundle (debug AAB with the install-time rootfs pack)
+        run: |
+          set -e
+          WORKERS="${BUILD_WORKERS:-2}"
+          set -o pipefail
+          ./gradlew bundleDebug -PplayBundle=true -Pchroot=false --no-daemon --no-configuration-cache --max-workers="$WORKERS" 2>&1 | tee play-bundle-build.log
+          ls -lh app/build/outputs/bundle/debug/
+
+      - name: Verify the AAB carries the rootfs in the pack, not the base
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/debug/*.aab | head -1)
+          echo "Bundle: $AAB"
+          unzip -l "$AAB" | grep -E "rootfs\.zip" || { echo "rootfs.zip not found in the bundle at all"; exit 1; }
+          unzip -l "$AAB" | grep -q "rootfs_pack/assets/rootfs.zip" || { echo "FAIL: rootfs.zip is not in the asset pack"; exit 1; }
+          if unzip -l "$AAB" | grep -q "base/assets/rootfs.zip"; then
+            echo "FAIL: rootfs.zip is duplicated in the base module"
+            exit 1
+          fi
+          echo "OK: rootfs.zip is only in the install-time asset pack"
+
+      - name: Upload the AAB as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: play-bundle-proof-aab
+          path: ${{ github.workspace }}/app/build/outputs/bundle/debug/*.aab
+          retention-days: 7
+          if-no-files-found: error
+
+      # One single APK with everything inside (base app + install-time rootfs pack), installable
+      # directly on a phone by tapping it — no PC, no adb, no bundletool needed on the phone.
+      - name: Build one universal APK from the bundle (everything in a single file)
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/debug/*.aab | head -1)
+          curl -fL -o bundletool.jar https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar
+          java -jar bundletool.jar build-apks --bundle="$AAB" --output=universal.apks --mode=universal \
+            --ks="$GITHUB_WORKSPACE/app/debug.keystore" --ks-key-alias=androiddebugkey \
+            --ks-pass=pass:android --key-pass=pass:android
+          unzip -o universal.apks universal.apk -d universal-out
+          ls -lh universal-out/universal.apk
+          unzip -l universal-out/universal.apk | grep -E "assets/rootfs\.zip" || { echo "FAIL: rootfs.zip missing from the universal APK"; exit 1; }
+          echo "OK: the universal APK carries rootfs.zip (everything in one file)"
+
+      - name: Upload the universal APK (install directly on a phone)
+        uses: actions/upload-artifact@v4
+        with:
+          name: anyagent-universal-apk
+          path: ${{ github.workspace }}/universal-out/universal.apk
+          retention-days: 7
+          if-no-files-found: error
