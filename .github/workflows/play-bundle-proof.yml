@@ -1,0 +1,144 @@
+name: Play Bundle Proof (rootfs asset pack)
+
+# Proof that the preloaded rootfs goes into the on-demand Play asset pack (-PplayBundle=true)
+# instead of the base assets: builds a debug bundle and checks the AAB contents.
+# Manual: Actions -> Play Bundle Proof (rootfs asset pack) -> Run workflow.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: anyagent-play-proof
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-play-bundle-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout source (private, with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/any-agent-source
+          token: ${{ secrets.SOURCE_PAT }}
+          # this build never pushes, so do not leave the token in the runner's git config
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Resolve ANDROID_HOME
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          java -version 2>&1 | head -1
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install SDK platform 37.1 + build-tools + NDK (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing — SDK not installed at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-37.1" "build-tools;37.0.0" "ndk;27.1.12297006" >/dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.1" || { echo "platforms;android-37.1 missing after install"; exit 1; }
+          test -d "$ANDROID_HOME/ndk/27.1.12297006" || { echo "NDK 27.1.12297006 missing after install"; exit 1; }
+
+      - name: Set up Go (for the bridge build)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agy_ide_bridge/go.mod
+          cache-dependency-path: agy_ide_bridge/go.sum
+
+      - name: Cache the pinned rootfs and pack zips
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/src/abi/arm64/assets/rootfs.zip
+            core_pack/src/main/assets/core.zip
+            claude_pack/src/main/assets/claude.zip
+            codex_pack/src/main/assets/codex.zip
+            opencode_pack/src/main/assets/opencode.zip
+            agy_pack/src/main/assets/agy.zip
+            dsh_pack/src/main/assets/dsh.zip
+            devtools_pack/src/main/assets/devtools.zip
+          key: rootfs-${{ hashFiles('scripts/download-rootfs.sh') }}
+
+      - name: Preload the pinned rootfs into the APK assets and the asset pack
+        run: |
+          set -e
+          bash scripts/download-rootfs.sh arm64 --with-packs
+          ls -lh app/src/abi/arm64/assets/rootfs.zip *_pack/src/main/assets/*.zip
+
+      - name: Build the Play bundle (debug AAB with the on-demand rootfs pack)
+        run: |
+          set -e
+          WORKERS="${BUILD_WORKERS:-2}"
+          set -o pipefail
+          ./gradlew bundleDebug -PplayBundle=true -Pchroot=false --no-daemon --no-configuration-cache --max-workers="$WORKERS" 2>&1 | tee play-bundle-build.log
+          ls -lh app/build/outputs/bundle/debug/
+
+      - name: Verify the AAB carries the rootfs in the pack, not the base
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/debug/*.aab | head -1)
+          echo "Bundle: $AAB"
+          for pack in core claude codex opencode agy dsh devtools model; do
+            unzip -l "$AAB" | grep -q "${pack}_pack/assets/$pack.zip" || { echo "FAIL: $pack.zip is not in its asset pack"; exit 1; }
+          done
+          if unzip -l "$AAB" | grep -q "base/assets/rootfs.zip"; then
+            echo "FAIL: rootfs.zip is duplicated in the base module"
+            exit 1
+          fi
+          echo "OK: every component zip is only in its own on-demand asset pack"
+
+      # (No public workflow artifacts: outputs go to a private draft release at the end.)
+
+      # One single APK with the base app only (the on-demand rootfs pack is delivered by Play
+      # after install, so it is not part of a universal APK), installable directly on a phone
+      # by tapping it — for code-only smoke tests without the Linux environment.
+      - name: Build one universal APK from the bundle (base app only)
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/debug/*.aab | head -1)
+          curl -fL -o bundletool.jar https://github.com/google/bundletool/releases/download/1.18.1/bundletool-all-1.18.1.jar
+          java -jar bundletool.jar build-apks --bundle="$AAB" --output=universal.apks --mode=universal \
+            --ks="$GITHUB_WORKSPACE/app/debug.keystore" --ks-key-alias=androiddebugkey \
+            --ks-pass=pass:android --key-pass=pass:android
+          unzip -o universal.apks universal.apk -d universal-out
+          ls -lh universal-out/universal.apk
+          if unzip -l universal-out/universal.apk | grep -q "assets/rootfs\.zip"; then
+            echo "FAIL: rootfs.zip must not be in the universal APK (it ships in the on-demand pack)"
+            exit 1
+          fi
+          echo "OK: the universal APK is base-only; the rootfs comes from the on-demand pack via Play"
+
+      # Build ran here (public repo = unlimited minutes); outputs are published only to a
+      # DRAFT release in the private source repo, never as public artifacts.
+      - name: Publish build outputs to the private repo (draft release)
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_PAT }}
+        run: |
+          set -e
+          AAB=$(ls app/build/outputs/bundle/debug/*.aab | head -1)
+          cp "$AAB" anyagent-proof.aab
+          cp universal-out/universal.apk anyagent-proof-universal.apk
+          TAG="ci-proof-${{ github.run_id }}"
+          gh release create "$TAG" \
+            --repo deenmate-dev/any-agent-source \
+            --title "Play bundle proof ${{ github.run_id }} (private)" \
+            --draft --prerelease --target main \
+            anyagent-proof.aab anyagent-proof-universal.apk
+          echo "Private draft release: https://github.com/deenmate-dev/any-agent-source/releases/tag/$TAG"

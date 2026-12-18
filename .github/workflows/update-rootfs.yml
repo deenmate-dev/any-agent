@@ -1,0 +1,107 @@
+name: Update bundled rootfs (latest)
+
+# Rebuilds the preloaded rootfs zip with the newest base packages and agent binaries:
+# scripts/build-rootfs.sh --latest downloads everything at build time (nothing is downloaded
+# by the installed app at runtime except through Google Play asset packs), splits the stage
+# into per-pack zips (core/claude/codex/opencode/agy/dsh/devtools), uploads the full zip and
+# every pack zip to the rootfs-v2 release, and this workflow commits the updated pinned
+# SHA-256/size constants (full zip and per-pack) back to main.
+# Manual: Actions -> Update bundled rootfs (latest) -> Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_release:
+        description: "Upload the new zip to the rootfs-v2 GitHub release"
+        type: boolean
+        default: true
+      commit_constants:
+        description: "Commit the updated SHA-256/size constants to main"
+        type: boolean
+        default: true
+      clean_rebuild:
+        description: "Stage from the clean Termux bootstrap + package list instead of stacking on the previous zip"
+        type: boolean
+        default: false
+
+concurrency:
+  group: anyagent-rootfs-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update-rootfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout source (private)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/any-agent-source
+          token: ${{ secrets.SOURCE_PAT }}
+          fetch-depth: 0
+
+      - name: Free runner disk (the rootfs staging needs ~10 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator || true
+          df -h / | tail -1
+
+      - name: Cache the Termux bootstrap zip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/anyagent-rootfs
+          key: bootstrap-${{ hashFiles('scripts/build-rootfs.sh') }}
+
+      - name: Build the latest rootfs zip and update the pinned constants
+        run: |
+          set -e
+          ARGS="--latest"
+          if [ "${{ inputs.clean_rebuild }}" = "true" ]; then ARGS="$ARGS --clean"; fi
+          if [ "${{ inputs.upload_to_release }}" = "true" ]; then ARGS="$ARGS --upload"; fi
+          bash scripts/build-rootfs.sh $ARGS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ANYAGENT_ROOTFS_OUT: ${{ github.workspace }}/rootfs-out
+
+      - name: Upload the new zip as a workflow artifact too
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-latest
+          path: |
+            ${{ github.workspace }}/rootfs-out/bootrapz_anyagents*.zip
+            ${{ github.workspace }}/rootfs-out/packs-*/*.zip
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Free the staged copies before committing (zips are gitignored; keep the runner lean)
+        run: |
+          rm -f app/src/abi/arm64/assets/rootfs.zip *_pack/src/main/assets/*.zip || true
+          df -h / | tail -1
+
+      # main is PR-protected and the workflow token cannot push to it directly, so the constants
+      # go up as a pull request (merge it on GitHub to move main to the new zip).
+      - name: Open a pull request with the updated constants
+        if: ${{ inputs.commit_constants }}
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_PAT }}
+        run: |
+          set -e
+          if git diff --quiet -- app/src/main/java/any/agents/data/local/LocalEnvironmentManager.kt scripts/download-rootfs.sh; then
+            echo "Constants unchanged (nothing new to commit)"
+            exit 0
+          fi
+          ASSET=$(grep -o 'bootrapz_anyagents_[^"]*\.zip' app/src/main/java/any/agents/data/local/LocalEnvironmentManager.kt | head -1)
+          SHA=$(grep -oE '[0-9a-f]{64}' app/src/main/java/any/agents/data/local/LocalEnvironmentManager.kt | head -1)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/src/main/java/any/agents/data/local/LocalEnvironmentManager.kt scripts/download-rootfs.sh
+          git commit -m "Update bundled rootfs to the latest base and agents"
+          BRANCH="rootfs-update-${{ github.run_id }}"
+          git push origin HEAD:$BRANCH
+          gh pr create --base main --head "$BRANCH" \
+            --title "Update bundled rootfs to the latest base and agents" \
+            --body "Automated by the Update bundled rootfs workflow. New preloaded zip: \`$ASSET\` (sha256 \`$SHA\`), uploaded to the rootfs-v2 release. Merging this moves main to the new zip; the next app build then preloads it."
