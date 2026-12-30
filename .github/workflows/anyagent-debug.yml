@@ -1,0 +1,139 @@
+name: Any Agent Debug APK (preload)
+
+# Debug build with the preloaded Linux rootfs: scripts/download-rootfs.sh
+# puts the pinned rootfs zip into the APK assets at build time, so the app
+# installs its Linux environment offline with no runtime download.
+# Manual: Actions -> Any Agent Debug APK (preload) -> Run workflow.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: anyagent-debug
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-anyagent-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout source (private, with submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/any-agent-source
+          token: ${{ secrets.SOURCE_PAT }}
+          # this build never pushes, so do not leave the token in the runner's git config
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Disk before
+        run: |
+          df -h / ~ | tail -n +1
+          df -h ~ | tail -1
+          free -h | head -2
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Resolve ANDROID_HOME
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          java -version 2>&1 | head -1
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install SDK platform 37.1 + build-tools + NDK (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing — SDK not installed at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-37.1" "build-tools;37.0.0" "ndk;27.1.12297006" >/dev/null || true
+          test -d "$ANDROID_HOME/platforms/android-37.1" || { echo "platforms;android-37.1 missing after install"; exit 1; }
+          test -d "$ANDROID_HOME/ndk/27.1.12297006" || { echo "NDK 27.1.12297006 missing after install"; exit 1; }
+          df -h ~ | tail -1
+
+      - name: Set up Go (for the bridge build)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: agy_ide_bridge/go.mod
+          cache-dependency-path: agy_ide_bridge/go.sum
+
+      - name: Cache the pinned rootfs zip
+        uses: actions/cache@v4
+        with:
+          path: app/src/abi/arm64/assets/rootfs.zip
+          key: rootfs-${{ hashFiles('scripts/download-rootfs.sh') }}
+
+      - name: Preload the pinned rootfs into the APK assets
+        run: |
+          set -e
+          bash scripts/download-rootfs.sh arm64
+          ls -lh app/src/abi/arm64/assets/rootfs.zip
+
+      - name: Build the debug APK (Gradle, JDK 21, Go for the bridge)
+        run: |
+          set -e
+          WORKERS="${BUILD_WORKERS:-2}"
+          set -o pipefail
+          ./gradlew assembleDebug -Pchroot=false --no-daemon --no-configuration-cache --max-workers="$WORKERS" 2>&1 | tee anyagent-build.log
+          ls -lh app/build/outputs/apk/debug/
+
+      - name: Publish to the runner publish dir
+        run: |
+          set -e
+          APP_DIR="$HOME/publish/apps/anyagent"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR"
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          cp -f "$APK" "$APP_DIR/anyagent-debug.apk"
+          SIZE=$(stat -c %s "$APP_DIR/anyagent-debug.apk")
+          SHA=$(sha256sum "$APP_DIR/anyagent-debug.apk" | awk '{print $1}')
+          VER=$(python3 -c "import json; print(json.load(open('version.json'))['version_name'])" 2>/dev/null || echo unknown)
+          printf '{"app":"anyagent","version":"%s","kind":"apk-debug","abi":"arm64","size":%d,"sha256":"%s","time":"%s"}\n' \
+            "$VER" "$SIZE" "$SHA" "$(date -u +%Y-%m-%dT%H:%M:%S)" > "$APP_DIR/anyagent.json"
+          cp -f "$APP_DIR/anyagent-debug.apk" "$GITHUB_WORKSPACE/anyagent-debug.apk"
+          ls -lh "$APP_DIR"
+          echo "PUBLISHED: $APP_DIR/anyagent-debug.apk ($SIZE bytes)"
+
+      # Not a public workflow artifact (anyone could sideload it instead of using Play):
+      # the APK goes to a DRAFT release in the private source repo, maintainers only.
+      - name: Publish the APK to the private repo (draft release)
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_PAT }}
+        run: |
+          set -e
+          TAG="ci-debug-${{ github.run_id }}"
+          gh release create "$TAG" \
+            --repo deenmate-dev/any-agent-source \
+            --title "Debug APK preload ${{ github.run_id }} (private)" \
+            --draft --prerelease --target main \
+            "$GITHUB_WORKSPACE/anyagent-debug.apk"
+          echo "Private draft release: https://github.com/deenmate-dev/any-agent-source/releases/tag/$TAG"
+
+      - name: Cleanup delivered outputs
+        if: always()
+        run: |
+          rm -rf "$HOME/publish/apps/anyagent" 2>/dev/null || true
+          rm -f app/build/outputs/apk/debug/*.apk 2>/dev/null || true
+          rm -f "$GITHUB_WORKSPACE/anyagent-debug.apk" 2>/dev/null || true
+          echo "after cleanup:"
+          df -h / | tail -1
+
+      - name: Light cleanup (keep Gradle/Go caches)
+        if: always()
+        run: |
+          df -h ~ | tail -1
+          rm -rf /tmp/gradle* /tmp/go.tar.gz 2>/dev/null || true
+          echo "WORKSPACE=$GITHUB_WORKSPACE"
